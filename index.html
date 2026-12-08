@@ -236,8 +236,10 @@ body{font-family:'Inter',sans-serif}
       </label>
       <input id="fileIn" type="file" accept="image/*" class="hidden" onchange="loadImage(event)">
       <div class="space-y-1">
+        <div class="flex items-center gap-2 text-xs"><label for="cnnServer" class="text-slate-400">Server CNN:</label><input id="cnnServer" class="inp w-48 font-mono" value="http://localhost:5000" onchange="onCnnServer()"></div>
+        <p class="text-[10px] text-slate-500 leading-relaxed">Jalankan <span class="font-mono">python index.py serve</span>. Fase dibaca dari model CNN yang sudah dilatih dengan foto berlabel (dari bentuk tanaman, tidak tergantung jarak foto).</p>
         <div class="flex items-center gap-2 text-xs"><label for="frameCm" class="text-slate-400">Lebar area foto (cm):</label><input id="frameCm" type="number" min="3" max="300" step="1" value="45" class="inp w-20" onchange="onFrameCm()"></div>
-        <p class="text-[10px] text-slate-500 leading-relaxed">Perkiraan jarak kiri&ndash;kanan area yang terlihat di foto. Foto dekat/zoom &rarr; isi kecil, foto jauh &rarr; isi besar. Angka ini menentukan ukuran daun, jadi selada kecil tidak lagi terbaca siap panen.</p>
+        <p class="text-[10px] text-slate-500 leading-relaxed">Perkiraan jarak kiri&ndash;kanan area yang terlihat di foto. Foto dekat/zoom &rarr; isi kecil, foto jauh &rarr; isi besar. Hanya dipakai untuk perkiraan cadangan bila model CNN belum aktif.</p>
       </div>
       <div class="grid grid-cols-2 gap-2">
         <div><p class="text-[10px] text-slate-500 mb-1">Gambar asli</p><canvas id="cvOrig" class="w-full rounded-lg bg-slate-900 border border-slate-800"></canvas></div>
@@ -814,22 +816,60 @@ function widthToHST(w){
   for(let i=1;i<P.length;i++) if(w<=P[i][0]){const a=P[i-1],b=P[i];return a[1]+(b[1]-a[1])*(w-a[0])/(b[0]-a[0])}
   return HARVEST;
 }
-function cnnToLSTM(wcm){
-  const h=clamp(Math.round(widthToHST(wcm)),1,HARVEST-1);
+function cnnToLSTM(h,ket){
+  h=clamp(Math.round(h),1,HARVEST-1);
   $('hstNow').value=h;
   runLSTM(true);
   let txt;
   if(lastForecast){
     let eff=lastForecast.hst0; lastForecast.days.forEach(d=>{eff+=d.gf});
     const p4=lstmPct(eff);
-    txt=`<span class="text-purple-300 font-semibold">LSTM</span> (HST ${h} dari lebar daun ${wcm.toFixed(1)} cm): hari ke-4 ${p4.toFixed(1)}% &bull; ${lstmPhase(p4)}. Detail di menu LSTM.`;
+    txt=`<span class="text-purple-300 font-semibold">LSTM</span> (HST ${h} ${ket}): hari ke-4 ${p4.toFixed(1)}% &bull; ${lstmPhase(p4)}. Detail di menu LSTM.`;
   }else txt=`<span class="text-purple-300 font-semibold">LSTM</span> (HST ${h}): ${lstmMsg}`;
   $('cnnPct').insertAdjacentHTML('beforeend','<p class="text-[11px] text-slate-400 pt-1 border-t border-slate-800">'+txt+'</p>');
 }
-let cnnState=null, cnnImg=null, cnnName='';
+const cnnSrvUrl=()=>($('cnnServer').value.trim()||'http://localhost:5000').replace(/\/+$/,'');
+function onCnnServer(){ save('cnn_server',$('cnnServer').value.trim()); }
+/* kirim foto ke model CNN (python index.py serve). null = server mati / model belum dilatih / foto ditolak. */
+async function cnnServerPredict(){
+  if(!cnnFile) return null;
+  try{
+    const fd=new FormData(); fd.append('file',cnnFile);
+    const r=await Promise.race([fetch(cnnSrvUrl()+'/predict',{method:'POST',body:fd}), new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),15000))]);
+    if(!r.ok) return null;
+    const j=await r.json();
+    return (j&&j.selada===true&&j.model===true&&j.probabilitas)?j:null;
+  }catch(e){ console.warn('Server CNN tidak aktif:',e.message); return null; }
+}
+/* perkiraan umur (HST) dari probabilitas fase model: bibit-remaja ~14, mendekati panen ~34, siap panen ~40 */
+const hstFromProbs=pr=>(pr['Masa Pertumbuhan']*14+pr['Mendekati Panen']*34+pr['Siap Panen']*40)/100;
+function renderPhase(phase,top,g,n,r){
+  $('cnnBadge').textContent=`${phase} (${top.toFixed(1)}%)`;
+  $('cnnBadge').className=BADGE_BASE+(phase==='Siap Panen'?'bg-purple-500/20 text-purple-200 border-purple-400/40':phase==='Mendekati Panen'?'bg-indigo-500/15 text-indigo-200 border-indigo-400/30':'bg-slate-700/40 text-slate-200 border-slate-500/40');
+  $('cnnPct').innerHTML=[['Masa Pertumbuhan',g,'#64748b'],['Mendekati Panen',n,'#818cf8'],['Siap Panen',r,'#a855f7']].map(x=>`<div><div class="flex justify-between"><span class="text-slate-300">${x[0]}</span><span class="font-semibold text-white">${x[1].toFixed(1)}%</span></div><div class="w-full bg-slate-800 h-1.5 rounded-full mt-1 overflow-hidden"><div class="h-full rounded-full" style="width:${x[1]}%;background:${x[2]}"></div></div></div>`).join('');
+  setBar([+g.toFixed(1),+n.toFixed(1),+r.toFixed(1)]);
+}
+/* hasil akhir: pakai model CNN kalau aktif; kalau tidak, pakai perkiraan ukuran (cadangan) dan beri tahu */
+async function finishCNN(wcm,phase,top){
+  const req=++cnnReq, j=await cnnServerPredict();
+  if(req!==cnnReq||!cnnImg) return;
+  if(j){
+    const pr=j.probabilitas, g=pr['Masa Pertumbuhan'], n=pr['Mendekati Panen'], r=pr['Siap Panen'];
+    cnnState={phase:j.fase,top:j.keyakinan,name:cnnName,src:'model'};
+    $('leafW').textContent='Model CNN'; $('leafPx').textContent='Fase dibaca dari bentuk tanaman oleh model CNN (tidak memakai ukuran, jadi tidak tergantung jarak foto).';
+    renderPhase(j.fase,j.keyakinan,g,n,r);
+    saveCNNHistory({t:nowStr(),file:cnnName,width:'-',phase:j.fase,conf:+j.keyakinan.toFixed(1)});
+    cnnToLSTM(hstFromProbs(pr),'dari fase model CNN');
+  }else{
+    saveCNNHistory({t:nowStr(),file:cnnName,width:+wcm.toFixed(2),phase,conf:+top.toFixed(1)});
+    cnnToLSTM(widthToHST(wcm),`dari lebar daun ${wcm.toFixed(1)} cm`);
+    $('cnnPct').insertAdjacentHTML('beforeend','<p class="text-[11px] text-amber-200 pt-1">Model CNN belum aktif (server mati atau belum dilatih), jadi ini hanya perkiraan dari ukuran dan bisa meleset. Jalankan <span class="font-mono">python index.py serve</span> setelah model dilatih.</p>');
+  }
+}
+let cnnState=null, cnnImg=null, cnnName='', cnnFile=null, cnnReq=0;
 function loadImage(ev){
   const f=ev.target.files[0]; if(!f) return;
-  cnnName=f.name; const url=URL.createObjectURL(f); const img=new Image();
+  cnnName=f.name; cnnFile=f; const url=URL.createObjectURL(f); const img=new Image();
   img.onload=()=>{cnnImg=img; analyzeCurrent(true)}; img.src=url;
 }
 function phaseOf(w,t1,t2){return w>=t2?'Siap Panen':w>=t1?'Mendekati Panen':'Masa Pertumbuhan'}
@@ -981,15 +1021,9 @@ function analyzeCurrent(saveIt){
   cnnState={w:wcm,phase,p,top,t1,t2,name:cnnName};
   $('leafW').textContent=wcm.toFixed(2)+' cm';
   $('leafPx').textContent=`diameter tanaman ${(frac*100).toFixed(1)}% lebar foto × ${fcm} cm = ${wcm.toFixed(2)} cm`;
-  $('cnnBadge').textContent=`${phase} (${top.toFixed(1)}%)`;
-  $('cnnBadge').className=BADGE_BASE+(phase==='Siap Panen'?'bg-purple-500/20 text-purple-200 border-purple-400/40':phase==='Mendekati Panen'?'bg-indigo-500/15 text-indigo-200 border-indigo-400/30':'bg-slate-700/40 text-slate-200 border-slate-500/40');
-  $('cnnPct').innerHTML=[['Masa Pertumbuhan',p.g,'#64748b'],['Mendekati Panen',p.n,'#818cf8'],['Siap Panen',p.r,'#a855f7']].map(x=>`<div><div class="flex justify-between"><span class="text-slate-300">${x[0]}</span><span class="font-semibold text-white">${x[1].toFixed(1)}%</span></div><div class="w-full bg-slate-800 h-1.5 rounded-full mt-1 overflow-hidden"><div class="h-full rounded-full" style="width:${x[1]}%;background:${x[2]}"></div></div></div>`).join('');
-  setBar([+p.g.toFixed(1),+p.n.toFixed(1),+p.r.toFixed(1)]);
+  renderPhase(phase,top,p.g,p.n,p.r);
  
-  if(saveIt===true){
-    saveCNNHistory({t:nowStr(),file:cnnName,width:+wcm.toFixed(2),phase,conf:+top.toFixed(1)});
-    cnnToLSTM(wcm);
-  }
+  if(saveIt===true) finishCNN(wcm,phase,top);
 }
  
 /* ============ HISTORY ============ */
@@ -1001,7 +1035,7 @@ function pickAt(arr,ms){   // ambil catatan terakhir yang waktunya <= waktu bari
   if(!Number.isFinite(ms)) return arr[arr.length-1];
   let best=null; for(const a of arr){ if(a.ms<=ms) best=a; else break; } return best;
 }
-const cnnText=r=>!r?'-':(r.conf==='-'?r.phase:`${r.phase} (${r.conf}%, ${r.width} cm)`);
+const cnnText=r=>!r?'-':(r.conf==='-'?r.phase:(r.width==='-'?`${r.phase} (${r.conf}%)`:`${r.phase} (${r.conf}%, ${r.width} cm)`));
 const lstmText=r=>r?r.txt:'-';
 function histRows(){
   const cnn=load('hist_cnn',[]).filter(r=>r.ms), lstm=load('hist_lstm',[]);
@@ -1084,6 +1118,7 @@ async function clearHistory(){
 window.onload=()=>{
   try{ initLiveCharts(); initGrowChart(); }catch(e){ console.error('Chart init:',e); }
   const fc=load('frame_cm',null); if(fc) $('frameCm').value=fc;
+  const cs=load('cnn_server',null); if(cs) $('cnnServer').value=cs;
   const pd=load('plant_date',null);
   if(pd) $('plantDate').value=pd;
   $('hstNow').value=''; updateGrowth();
