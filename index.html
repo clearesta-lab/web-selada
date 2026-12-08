@@ -922,16 +922,16 @@ function analyzeCurrent(saveIt){
   // ---- validasi: apakah ini selada? ----
   const gRatio=cg/N, hueMean=cg?hueSum/cg:0, oRatio=cother/N;
   // gumpalan hijau terbesar (bintik hijau tersebar bukan tanaman)
-  let maxComp=0;
+  let maxComp=0; const comps=[];   // tiap gumpalan hijau (satu tanaman / satu kelompok): jumlah piksel + lebar
   { const seen=new Uint8Array(N), stk=[];
     for(let s0=0;s0<N;s0++){
-      if(!zone[s0]||seen[s0]) continue; seen[s0]=1; stk.push(s0); let g=0;
-      while(stk.length){ const i=stk.pop(), x=i%W; if(gm[i]) g++;
+      if(!zone[s0]||seen[s0]) continue; seen[s0]=1; stk.push(s0); let g=0, mnx=W, mxx=-1;
+      while(stk.length){ const i=stk.pop(), x=i%W; if(gm[i]){ g++; if(x<mnx) mnx=x; if(x>mxx) mxx=x; }
         if(x>0&&zone[i-1]&&!seen[i-1]){seen[i-1]=1;stk.push(i-1)}
         if(x<W-1&&zone[i+1]&&!seen[i+1]){seen[i+1]=1;stk.push(i+1)}
         if(i>=W&&zone[i-W]&&!seen[i-W]){seen[i-W]=1;stk.push(i-W)}
         if(i<N-W&&zone[i+W]&&!seen[i+W]){seen[i+W]=1;stk.push(i+W)} }
-      if(g>maxComp) maxComp=g; } }
+      if(g>maxComp) maxComp=g; if(g>0) comps.push({g,w:mxx-mnx+1}); } }
   let reason='';
   // batas dilonggarkan agar selada kecil (bibit) & remaja yang areanya kecil di foto tetap terbaca
   if(gRatio<.004||maxComp<250) reason='Daun hijau hampir tidak terdeteksi ('+(gRatio*100).toFixed(1)+'% area gambar).';
@@ -951,13 +951,16 @@ function analyzeCurrent(saveIt){
  
   // ---- kematangan berdasar lebar daun ----
   const x1=xs[Math.floor(xs.length*.01)], x2=xs[Math.ceil(xs.length*.99)-1];
-  // ukuran daun = (lebar daun / lebar foto) x lebar area foto (cm). Dengan begitu hasil tidak bergantung resolusi/megapiksel foto.
-  const frac=(x2-x1)/W, fcm=getFrameCm();
+  // ukuran daun = lebar TIPIKAL SATU tanaman (median gumpalan hijau yang berarti) / lebar foto x lebar area foto (cm).
+  // Bukan jarak daun paling kiri sampai paling kanan: beberapa bibit tersebar di foto tidak boleh dihitung sebagai satu daun raksasa.
+  const sig2=comps.filter(c=>c.g>=Math.max(150,maxComp*.2)).map(c=>c.w).sort((a,b)=>a-b);
+  const wPx=sig2.length?sig2[Math.floor(sig2.length/2)]:(xs[Math.ceil(xs.length*.99)-1]-xs[Math.floor(xs.length*.01)]);
+  const frac=wPx/W, fcm=getFrameCm(), nPlant=sig2.length;
   const wcm=frac*fcm, t1=CNN_T1, t2=CNN_T2;
   const p=probs(wcm,t1,t2), phase=phaseOf(wcm,t1,t2), top=Math.max(p.g,p.n,p.r);
   cnnState={w:wcm,phase,p,top,t1,t2,name:cnnName};
   $('leafW').textContent=wcm.toFixed(2)+' cm';
-  $('leafPx').textContent=`${(frac*100).toFixed(1)}% lebar foto × ${fcm} cm = ${wcm.toFixed(2)} cm`;
+  $('leafPx').textContent=`${nPlant} tanaman/gumpalan terdeteksi, lebar tipikal ${(frac*100).toFixed(1)}% foto × ${fcm} cm = ${wcm.toFixed(2)} cm`;
   $('cnnBadge').textContent=`${phase} (${top.toFixed(1)}%)`;
   $('cnnBadge').className=BADGE_BASE+(phase==='Siap Panen'?'bg-purple-500/20 text-purple-200 border-purple-400/40':phase==='Mendekati Panen'?'bg-indigo-500/15 text-indigo-200 border-indigo-400/30':'bg-slate-700/40 text-slate-200 border-slate-500/40');
   $('cnnPct').innerHTML=[['Masa Pertumbuhan',p.g,'#64748b'],['Mendekati Panen',p.n,'#818cf8'],['Siap Panen',p.r,'#a855f7']].map(x=>`<div><div class="flex justify-between"><span class="text-slate-300">${x[0]}</span><span class="font-semibold text-white">${x[1].toFixed(1)}%</span></div><div class="w-full bg-slate-800 h-1.5 rounded-full mt-1 overflow-hidden"><div class="h-full rounded-full" style="width:${x[1]}%;background:${x[2]}"></div></div></div>`).join('');
