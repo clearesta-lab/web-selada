@@ -235,6 +235,10 @@ body{font-family:'Inter',sans-serif}
         <p class="text-[10px] text-slate-500">JPG / PNG</p>
       </label>
       <input id="fileIn" type="file" accept="image/*" class="hidden" onchange="loadImage(event)">
+      <div class="space-y-1">
+        <div class="flex items-center gap-2 text-xs"><label for="frameCm" class="text-slate-400">Lebar area foto (cm):</label><input id="frameCm" type="number" min="3" max="300" step="1" value="20" class="inp w-20" onchange="onFrameCm()"></div>
+        <p class="text-[10px] text-slate-500 leading-relaxed">Perkiraan jarak kiri&ndash;kanan area yang terlihat di foto. Foto dekat/zoom &rarr; isi kecil, foto jauh &rarr; isi besar. Angka ini menentukan ukuran daun, jadi selada kecil tidak lagi terbaca siap panen.</p>
+      </div>
       <div class="grid grid-cols-2 gap-2">
         <div><p class="text-[10px] text-slate-500 mb-1">Gambar asli</p><canvas id="cvOrig" class="w-full rounded-lg bg-slate-900 border border-slate-800"></canvas></div>
         <div><p class="text-[10px] text-slate-500 mb-1">Segmentasi daun</p><canvas id="cvMask" class="w-full rounded-lg bg-slate-900 border border-slate-800"></canvas></div>
@@ -488,28 +492,24 @@ function sortHistory(rows){
   return rows.slice().sort((a,b)=>String(a.t).localeCompare(String(b.t)));
 }
 
-/* tampilan (grafik, tabel real-time, history) hanya memuat data HARI INI; data lama tidak ditampilkan.
-   firebaseHistory tetap lengkap di memori supaya LSTM masih bisa memakai tren beberapa hari. */
-function dayKey(t){
+/* Data dipertahankan: semua data yang masuk ke Firebase sejak HISTORY_SINCE ditampilkan dan tidak pernah dibersihkan otomatis
+   (ganti hari tidak menghapus apa pun). Data sebelum tanggal itu adalah data lama yang sudah dibersihkan, jadi disembunyikan.
+   Mau menampilkan semuanya? Kosongkan nilai HISTORY_SINCE. */
+const HISTORY_SINCE='2026-12-03';
+function parseDay(t){
   const s=String(t).trim(); let d;
   if(/^\d{10,13}$/.test(s)) d=new Date(s.length===10?+s*1000:+s);
   else d=new Date(s.replace(' ','T'));
   if(isNaN(d)){ const m=s.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})/); if(m) d=new Date(+m[3],+m[2]-1,+m[1]); }
-  if(isNaN(d)) return null;
-  return d.getFullYear()+'-'+d.getMonth()+'-'+d.getDate();
+  return isNaN(d)?null:d;
 }
-const isToday=t=>{const k=dayKey(t), n=new Date(); return k===null || k===n.getFullYear()+'-'+n.getMonth()+'-'+n.getDate()};   // format waktu tak dikenal -> tetap ditampilkan
-/* data baru terus masuk: tiap ganti hari otomatis menampilkan hari baru.
-   Kalau belum ada data bertanggal hari ini (mis. jam ESP32 belum sinkron), tampilkan hari terbaru yang ada di Firebase supaya tabel tidak kosong. */
-function todayRows(){
-  const t=firebaseHistory.filter(r=>isToday(r.t));
-  if(t.length||!firebaseHistory.length) return t;
-  const k=dayKey(firebaseHistory[firebaseHistory.length-1].t);
-  return firebaseHistory.filter(r=>dayKey(r.t)===k);
-}
+function dayKey(t){ const d=parseDay(t); return d?d.getFullYear()+'-'+d.getMonth()+'-'+d.getDate():null; }
+const SINCE_MS=HISTORY_SINCE?new Date(HISTORY_SINCE+'T00:00:00').getTime():-Infinity;
+const isKept=t=>{const d=parseDay(t); return !d||d.getTime()>=SINCE_MS;};   // format waktu tak dikenal -> tetap ditampilkan
+const keptRows=()=>firebaseHistory.filter(r=>isKept(r.t));
 function applyFirebaseHistory(raw){
   firebaseHistory=sortHistory(normalizeHistory(raw));
-  const latest=todayRows().slice(-MAXPTS);
+  const latest=keptRows().slice(-MAXPTS);
   charts.soil.data.labels=latest.map(r=>r.t.slice(-8));
   charts.soil.data.datasets[0].data=latest.map(r=>r.soil);
   charts.temp.data.labels=latest.map(r=>r.t.slice(-8));
@@ -529,7 +529,7 @@ function soilStatusHtml(soil){
 function renderRealtimeRows(rows){
   $('rtBody').innerHTML=rows.map((r,i)=>{
     return `<tr class="${i===0?'bg-purple-500/5':''} hover:bg-slate-800/50"><td class="p-3 font-medium text-white">${esc(r.t)}</td><td class="p-3">${r.soil.toFixed(1)}</td><td class="p-3">${r.temp.toFixed(1)}</td><td class="p-3">${r.hum.toFixed(1)}</td><td class="p-3 ${r.pump?'text-purple-300 font-semibold':''}">${r.pump?'ON':'OFF'}</td><td class="p-3">${soilStatusHtml(r.soil)}</td></tr>`;
-  }).join('') || '<tr><td colspan="6" class="p-3 text-slate-500">Belum ada data Firebase hari ini.</td></tr>';
+  }).join('') || '<tr><td colspan="6" class="p-3 text-slate-500">Belum ada data Firebase.</td></tr>';
 }
 
 async function pollFirebase(){
@@ -804,7 +804,9 @@ function renderLSTMDays(hst0,days,res){
 }
  
 /* ============ CNN ============ */
-const CNN_SCALE=40, CNN_T1=6, CNN_T2=9;
+const CNN_T1=6, CNN_T2=9;
+const getFrameCm=()=>clamp(parseFloat($('frameCm').value)||20,3,300);
+function onFrameCm(){ save('frame_cm',getFrameCm()); if(cnnImg) analyzeCurrent(true); }
 /* CNN -> LSTM: lebar daun hasil CNN diubah jadi perkiraan umur (HST), lalu LSTM langsung memprediksi.
    Titik acuan disamakan dengan fase: 6 cm = awal Mendekati Panen (HST 29.4 = 70%), 9 cm = Siap Panen (HST 37.8 = 90%). */
 function widthToHST(w){
@@ -949,12 +951,13 @@ function analyzeCurrent(saveIt){
  
   // ---- kematangan berdasar lebar daun ----
   const x1=xs[Math.floor(xs.length*.01)], x2=xs[Math.ceil(xs.length*.99)-1];
-  const pxOrig=(x2-x1)/sc, scale=CNN_SCALE;
-  const wcm=pxOrig/scale, t1=CNN_T1, t2=CNN_T2;
+  // ukuran daun = (lebar daun / lebar foto) x lebar area foto (cm). Dengan begitu hasil tidak bergantung resolusi/megapiksel foto.
+  const frac=(x2-x1)/W, fcm=getFrameCm();
+  const wcm=frac*fcm, t1=CNN_T1, t2=CNN_T2;
   const p=probs(wcm,t1,t2), phase=phaseOf(wcm,t1,t2), top=Math.max(p.g,p.n,p.r);
   cnnState={w:wcm,phase,p,top,t1,t2,name:cnnName};
   $('leafW').textContent=wcm.toFixed(2)+' cm';
-  $('leafPx').textContent=`${pxOrig.toFixed(0)} px ÷ ${scale} px/cm = ${wcm.toFixed(2)} cm`;
+  $('leafPx').textContent=`${(frac*100).toFixed(1)}% lebar foto × ${fcm} cm = ${wcm.toFixed(2)} cm`;
   $('cnnBadge').textContent=`${phase} (${top.toFixed(1)}%)`;
   $('cnnBadge').className=BADGE_BASE+(phase==='Siap Panen'?'bg-purple-500/20 text-purple-200 border-purple-400/40':phase==='Mendekati Panen'?'bg-indigo-500/15 text-indigo-200 border-indigo-400/30':'bg-slate-700/40 text-slate-200 border-slate-500/40');
   $('cnnPct').innerHTML=[['Masa Pertumbuhan',p.g,'#64748b'],['Mendekati Panen',p.n,'#818cf8'],['Siap Panen',p.r,'#a855f7']].map(x=>`<div><div class="flex justify-between"><span class="text-slate-300">${x[0]}</span><span class="font-semibold text-white">${x[1].toFixed(1)}%</span></div><div class="w-full bg-slate-800 h-1.5 rounded-full mt-1 overflow-hidden"><div class="h-full rounded-full" style="width:${x[1]}%;background:${x[2]}"></div></div></div>`).join('');
@@ -977,14 +980,9 @@ function pickAt(arr,ms){   // ambil catatan terakhir yang waktunya <= waktu bari
 }
 const cnnText=r=>!r?'-':(r.conf==='-'?r.phase:`${r.phase} (${r.conf}%, ${r.width} cm)`);
 const lstmText=r=>r?r.txt:'-';
-function purgeOldLocal(){   // riwayat CNN & LSTM di browser: hanya simpan yang hari ini
-  const n=new Date(), ok=r=>{const d=new Date(r.ms);return r.ms&&d.getFullYear()===n.getFullYear()&&d.getMonth()===n.getMonth()&&d.getDate()===n.getDate()};
-  ['hist_cnn','hist_lstm'].forEach(k=>{const a=load(k,[]), b=a.filter(ok); if(b.length!==a.length) save(k,b)});
-}
 function histRows(){
   const cnn=load('hist_cnn',[]).filter(r=>r.ms), lstm=load('hist_lstm',[]);
-  purgeOldLocal();
-  return todayRows().reverse().map(r=>{
+  return keptRows().reverse().map(r=>{
     const ms=lstmT(r.t);
     return {id:r.id,t:r.t,soil:r.soil,temp:r.temp,hum:r.hum,pump:r.pump?'ON':'OFF',mode:'Firebase',
             cnn:cnnText(pickAt(cnn,ms)),lstm:lstmText(pickAt(lstm,ms))};
@@ -1006,7 +1004,7 @@ function renderHistory(){
   const live=new Set(all.map(r=>r.id)); histSel.forEach(id=>{ if(!live.has(id)) histSel.delete(id); });   // buang pilihan yang barisnya sudah tidak ada
   const rows=all.filter(r=>[r.t,r.soil,r.temp,r.hum,r.pump,r.mode,r.cnn,r.lstm].join(' ').toLowerCase().includes(q));
   histVisible=rows.map(r=>r.id);
-  $('histBody').innerHTML=rows.map(r=>`<tr class="hover:bg-slate-800/50 ${histSel.has(r.id)?'bg-red-500/5':''}"><td class="p-3"><input type="checkbox" class="accent-purple-500 cursor-pointer" data-id="${esc(r.id)}" ${histSel.has(r.id)?'checked':''} onchange="histToggle(this.dataset.id,this.checked)"></td><td class="p-3 text-white">${esc(r.t)}</td><td class="p-3">${r.soil}</td><td class="p-3">${r.temp}</td><td class="p-3">${r.hum}</td><td class="p-3">${r.pump}</td><td class="p-3">${r.mode}</td><td class="p-3">${esc(r.cnn)}</td><td class="p-3">${esc(r.lstm)}</td></tr>`).join('')||'<tr><td colspan="9" class="p-3 text-slate-500">Belum ada data hari ini.</td></tr>';
+  $('histBody').innerHTML=rows.map(r=>`<tr class="hover:bg-slate-800/50 ${histSel.has(r.id)?'bg-red-500/5':''}"><td class="p-3"><input type="checkbox" class="accent-purple-500 cursor-pointer" data-id="${esc(r.id)}" ${histSel.has(r.id)?'checked':''} onchange="histToggle(this.dataset.id,this.checked)"></td><td class="p-3 text-white">${esc(r.t)}</td><td class="p-3">${r.soil}</td><td class="p-3">${r.temp}</td><td class="p-3">${r.hum}</td><td class="p-3">${r.pump}</td><td class="p-3">${r.mode}</td><td class="p-3">${esc(r.cnn)}</td><td class="p-3">${esc(r.lstm)}</td></tr>`).join('')||'<tr><td colspan="9" class="p-3 text-slate-500">Belum ada data.</td></tr>';
   histUpdateSel();
 }
 
@@ -1049,8 +1047,8 @@ async function deleteSelected(){
 }
 async function clearHistory(){
   if(histBusy) return;
-  const total=firebaseHistory.length, shown=todayRows().length;
-  const k=prompt(`HAPUS SEMUA DATA\n\nIni menghapus seluruh riwayat sensor di Firebase (soil, suhu, kelembapan, pompa): ${total} entri dari semua hari, ${shown} di antaranya tampil di tabel ini. Riwayat hasil CNN & LSTM di browser juga ikut terhapus.\n\nData yang dihapus tidak bisa dikembalikan, dan Firebase ini dipakai bersama.\n\nKetik HAPUS untuk melanjutkan:`);
+  const total=firebaseHistory.length, shown=keptRows().length;
+  const k=prompt(`HAPUS SEMUA DATA\n\nIni menghapus seluruh riwayat sensor di Firebase (soil, suhu, kelembapan, pompa): ${total} entri, ${shown} di antaranya tampil di tabel ini. Riwayat hasil CNN & LSTM di browser juga ikut terhapus.\n\nData yang dihapus tidak bisa dikembalikan, dan Firebase ini dipakai bersama.\n\nKetik HAPUS untuk melanjutkan:`);
   if(k===null) return;
   if(k.trim()!=='HAPUS'){ alert('Dibatalkan: kata konfirmasi tidak sesuai.'); return; }
   histBusy=true;
@@ -1062,6 +1060,7 @@ async function clearHistory(){
 /* ============ INIT ============ */
 window.onload=()=>{
   try{ initLiveCharts(); initGrowChart(); }catch(e){ console.error('Chart init:',e); }
+  const fc=load('frame_cm',null); if(fc) $('frameCm').value=fc;
   const pd=load('plant_date',null);
   if(pd) $('plantDate').value=pd;
   $('hstNow').value=''; updateGrowth();
