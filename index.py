@@ -1,3 +1,10 @@
+"""CNN fase pertumbuhan selada.
+Pemakaian:
+    python index.py cek               hitung jumlah foto per fase
+    python index.py train             latih model dari folder dataset/
+    python index.py predict foto.jpg  analisis satu foto
+    python index.py serve             API di http://localhost:5000 (dipakai halaman HTML)
+"""
 import json
 import os
 import sys
